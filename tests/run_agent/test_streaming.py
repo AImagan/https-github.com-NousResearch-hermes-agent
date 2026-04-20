@@ -173,8 +173,6 @@ class TestStreamingAccumulator:
             base_url="https://openrouter.ai/api/v1",
             model="test/model",
             provider="openrouter",
-            api_key="test-key",
-            base_url="https://openrouter.ai/api/v1",
             quiet_mode=True,
             skip_context_files=True,
             skip_memory=True,
