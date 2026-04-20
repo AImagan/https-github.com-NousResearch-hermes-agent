@@ -142,20 +142,37 @@ def _forbids_sampling_params(model: str) -> bool:
     return any(v in model for v in _NO_SAMPLING_PARAMS_SUBSTRINGS)
 
 
-# Beta headers for enhanced features (sent with ALL auth types).
-# As of Opus 4.7 (2026-04-16), both of these are GA on Claude 4.6+ — the
-# beta headers are still accepted (harmless no-op) but not required. Kept
-# here so older Claude (4.5, 4.1) + third-party Anthropic-compat endpoints
-# that still gate on the headers continue to get the enhanced features.
-# Migration guide: remove these if you no longer support ≤4.5 models.
+# Beta headers safe to send to any Anthropic-wire endpoint (including
+# third-party Anthropic-compatible providers like MiniMax, Azure AI
+# Foundry, AWS Bedrock proxies, etc.).
 _COMMON_BETAS = [
     "interleaved-thinking-2025-05-14",
     "fine-grained-tool-streaming-2025-05-14",
+]
+# Beta headers that only Anthropic's official API (api.anthropic.com)
+# recognises.  Third-party providers reject unknown betas or route
+# requests incorrectly when these are present, so gate them to the
+# official endpoint only.
+_ANTHROPIC_ONLY_BETAS = [
+    "computer-use-2025-11-24",
+    "context-management-2025-06-27",
 ]
 # MiniMax's Anthropic-compatible endpoints fail tool-use requests when
 # the fine-grained tool streaming beta is present.  Omit it so tool calls
 # fall back to the provider's default response path.
 _TOOL_STREAMING_BETA = "fine-grained-tool-streaming-2025-05-14"
+
+
+def _is_anthropic_official_endpoint(base_url: str) -> bool:
+    """True when the endpoint is Anthropic's own API (default or api.anthropic.com)."""
+    if not base_url:
+        return True
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(base_url).hostname or "").lower()
+        return host == "api.anthropic.com" or host.endswith(".anthropic.com")
+    except Exception:
+        return False
 
 # Fast mode beta — enables the ``speed: "fast"`` request parameter for
 # significantly higher output token throughput on Opus 4.6 (~2.5x).
@@ -280,12 +297,17 @@ def _requires_bearer_auth(base_url: str | None) -> bool:
 
 
 def _common_betas_for_base_url(base_url: str | None) -> list[str]:
-    """Return the beta headers that are safe for the configured endpoint.
+    """Return the commonly-supported beta headers for the configured endpoint.
 
     MiniMax's Anthropic-compatible endpoints (Bearer-auth) reject requests
     that include Anthropic's ``fine-grained-tool-streaming`` beta — every
     tool-use message triggers a connection error.  Strip that beta for
     Bearer-auth endpoints while keeping all other betas intact.
+
+    This is a pure helper: it returns only the betas that are universally
+    compatible.  Anthropic-only betas (computer-use, context-management)
+    are added separately by ``build_anthropic_client`` on the branches
+    where the endpoint is known to be api.anthropic.com.
     """
     if _requires_bearer_auth(base_url):
         return [b for b in _COMMON_BETAS if b != _TOOL_STREAMING_BETA]
@@ -339,9 +361,12 @@ def build_anthropic_client(api_key: str, base_url: str = None, timeout: float = 
             kwargs["default_headers"] = {"anthropic-beta": ",".join(common_betas)}
     elif _is_oauth_token(api_key):
         # OAuth access token / setup-token → Bearer auth + Claude Code identity.
+        # OAuth only routes through api.anthropic.com, so it always gets the
+        # Anthropic-only betas (computer-use, context-management) alongside
+        # the OAuth-specific ones.
         # Anthropic routes OAuth requests based on user-agent and headers;
         # without Claude Code's fingerprint, requests get intermittent 500s.
-        all_betas = common_betas + _OAUTH_ONLY_BETAS
+        all_betas = common_betas + list(_ANTHROPIC_ONLY_BETAS) + _OAUTH_ONLY_BETAS
         kwargs["auth_token"] = api_key
         kwargs["default_headers"] = {
             "anthropic-beta": ",".join(all_betas),
@@ -349,10 +374,16 @@ def build_anthropic_client(api_key: str, base_url: str = None, timeout: float = 
             "x-app": "cli",
         }
     else:
-        # Regular API key → x-api-key header + common betas
+        # Regular API key → x-api-key header + common betas.
+        # Anthropic-only betas (computer-use, context-management) are added
+        # only when the endpoint is api.anthropic.com itself; third-party
+        # proxies are already handled above and never reach this branch.
         kwargs["api_key"] = api_key
-        if common_betas:
-            kwargs["default_headers"] = {"anthropic-beta": ",".join(common_betas)}
+        betas = list(common_betas)
+        if _is_anthropic_official_endpoint(normalized_base_url):
+            betas.extend(_ANTHROPIC_ONLY_BETAS)
+        if betas:
+            kwargs["default_headers"] = {"anthropic-beta": ",".join(betas)}
 
     return _anthropic_sdk.Anthropic(**kwargs)
 
@@ -1070,8 +1101,23 @@ def convert_messages_to_anthropic(
             continue
 
         if role == "tool":
-            # Sanitize tool_use_id and ensure non-empty content
-            result_content = content if isinstance(content, str) else json.dumps(content)
+            # Sanitize tool_use_id and ensure non-empty content.
+            # Check for multimodal content blocks (computer_use screenshots).
+            # Stored in _anthropic_content_blocks to keep "content" as a string
+            # for compatibility with trajectory/session code paths.
+            multimodal_blocks = m.get("_anthropic_content_blocks")
+            if isinstance(multimodal_blocks, list) and multimodal_blocks:
+                # Include text content alongside image blocks so Claude sees
+                # the MEDIA: path and can include it in its response for gateway.
+                text_content = content if isinstance(content, str) and content.strip() else None
+                if text_content:
+                    result_content = [{"type": "text", "text": text_content}] + multimodal_blocks
+                else:
+                    result_content = multimodal_blocks
+            elif isinstance(content, str):
+                result_content = content
+            else:
+                result_content = json.dumps(content) if content else "(no output)"
             if not result_content:
                 result_content = "(no output)"
             tool_result = {
@@ -1267,6 +1313,50 @@ def convert_messages_to_anthropic(
             if isinstance(b, dict) and b.get("type") in _THINKING_TYPES:
                 b.pop("cache_control", None)
 
+    # ── Image eviction: keep only the most recent N screenshots ─────
+    # computer_use screenshots (base64 images) sit inside tool_result blocks:
+    #   msg["content"] = [{"type": "tool_result", "content": [{"type": "image", ...}]}]
+    # They accumulate and are sent with every API call. Each costs ~1,465
+    # tokens; after 10+ the conversation becomes very slow even for simple
+    # text queries. Walk backward, keep the most recent _MAX_KEEP_IMAGES,
+    # replace older ones with a text placeholder.
+    #
+    # Performance vs context trade-off:
+    #   1           — fastest, but model can't compare before/after
+    #   3 (default) — enables before/after verification (needed for the
+    #                 SKILL.md drag workflow: source icon zoom → drag →
+    #                 result screenshot). Adds ~3K tokens per call vs 1,
+    #                 acceptable for the clarity gain.
+    #   5+          — rarely useful, significant latency impact
+    #
+    # Server-side context management (clear_tool_uses_20250919) also keeps
+    # the latest 3 tool results, so we match it here for consistency.
+    _MAX_KEEP_IMAGES = 3
+    _image_count = 0
+    for msg in reversed(result):
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            inner = block.get("content")
+            if not isinstance(inner, list):
+                continue
+            has_image = any(
+                isinstance(b, dict) and b.get("type") == "image"
+                for b in inner
+            )
+            if not has_image:
+                continue
+            _image_count += 1
+            if _image_count > _MAX_KEEP_IMAGES:
+                block["content"] = [
+                    b if b.get("type") != "image"
+                    else {"type": "text", "text": "[screenshot removed to save context]"}
+                    for b in inner
+                ]
+
     return system, result
 
 
@@ -1282,6 +1372,8 @@ def build_anthropic_kwargs(
     context_length: Optional[int] = None,
     base_url: str | None = None,
     fast_mode: bool = False,
+    native_tools: Optional[List[Dict]] = None,
+    context_management: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build kwargs for anthropic.messages.create().
 
@@ -1320,6 +1412,10 @@ def build_anthropic_kwargs(
     fast-mode beta header for ~2.5x faster output throughput on Opus 4.6.
     Currently only supported on native Anthropic endpoints (not third-party
     compatible ones).
+
+    When *context_management* is provided, enables server-side context editing
+    (e.g. clearing old tool results). Only used with computer_use to reduce
+    token costs from accumulated screenshots.
     """
     system, anthropic_messages = convert_messages_to_anthropic(messages, base_url=base_url)
     anthropic_tools = convert_tools_to_anthropic(tools) if tools else []
@@ -1335,6 +1431,13 @@ def build_anthropic_kwargs(
     # branch is not taken.
     if context_length and effective_max_tokens > context_length:
         effective_max_tokens = max(context_length - 1, 1)
+
+    # Append native Anthropic tool types (e.g. computer_use) that bypass
+    # the OpenAI-to-Anthropic conversion — they use Anthropic's own format.
+    # Must happen BEFORE OAuth prefixing so native tools also get the mcp_
+    # prefix, keeping tool definitions consistent with message history.
+    if native_tools:
+        anthropic_tools.extend(native_tools)
 
     # ── OAuth: Claude Code identity ──────────────────────────────────
     if is_oauth:
@@ -1359,19 +1462,25 @@ def build_anthropic_kwargs(
                 block["text"] = text
 
         # 3. Prefix tool names with mcp_ (Claude Code convention)
+        #    Skip native Anthropic tool types (e.g. computer_20251124) —
+        #    their names are fixed by the API and must not be prefixed.
+        _NATIVE_TOOL_TYPES = {"computer_20251124", "text_editor_20250124", "bash_20250124"}
         if anthropic_tools:
             for tool in anthropic_tools:
-                if "name" in tool:
+                if "name" in tool and tool.get("type") not in _NATIVE_TOOL_TYPES:
                     tool["name"] = _MCP_TOOL_PREFIX + tool["name"]
 
         # 4. Prefix tool names in message history (tool_use and tool_result blocks)
+        #    Skip native tool names (e.g. "computer") — same reason as step 3.
+        _native_tool_names = {t["name"] for t in (native_tools or []) if "name" in t}
         for msg in anthropic_messages:
             content = msg.get("content")
             if isinstance(content, list):
                 for block in content:
                     if isinstance(block, dict):
                         if block.get("type") == "tool_use" and "name" in block:
-                            if not block["name"].startswith(_MCP_TOOL_PREFIX):
+                            if (not block["name"].startswith(_MCP_TOOL_PREFIX)
+                                    and block["name"] not in _native_tool_names):
                                 block["name"] = _MCP_TOOL_PREFIX + block["name"]
                         elif block.get("type") == "tool_result" and "tool_use_id" in block:
                             pass  # tool_result uses ID, not name
@@ -1384,6 +1493,12 @@ def build_anthropic_kwargs(
 
     if system:
         kwargs["system"] = system
+
+    # Server-side context editing (beta) — clears old tool results to
+    # reduce token costs. Currently only enabled for computer_use sessions
+    # where accumulated screenshots bloat context rapidly.
+    if context_management:
+        kwargs["context_management"] = context_management
 
     if anthropic_tools:
         kwargs["tools"] = anthropic_tools
