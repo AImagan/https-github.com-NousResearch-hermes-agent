@@ -607,6 +607,7 @@ class AIAgent:
         checkpoint_max_snapshots: int = 50,
         pass_session_id: bool = False,
         persist_session: bool = True,
+        e2ee_config: Optional[Dict[str, Any]] = None,
     ):
         """
         Initialize the AI Agent.
@@ -675,6 +676,7 @@ class AIAgent:
         self.pass_session_id = pass_session_id
         self.persist_session = persist_session
         self._credential_pool = credential_pool
+        self._e2ee_config = e2ee_config
         self.log_prefix_chars = log_prefix_chars
         self.log_prefix = f"{log_prefix} " if log_prefix else ""
         # Store effective base URL for feature detection (prompt caching, reasoning, etc.)
@@ -4472,9 +4474,17 @@ class AIAgent:
                 elif hasattr(_socket, "TCP_KEEPALIVE"):
                     # macOS (uses TCP_KEEPALIVE instead of TCP_KEEPIDLE)
                     _sock_opts.append((_socket.IPPROTO_TCP, _socket.TCP_KEEPALIVE, 30))
-                client_kwargs["http_client"] = _httpx.Client(
-                    transport=_httpx.HTTPTransport(socket_options=_sock_opts),
-                )
+                inner_transport = _httpx.HTTPTransport(socket_options=_sock_opts)
+                e2ee_cfg = getattr(self, "_e2ee_config", None)
+                if e2ee_cfg and e2ee_cfg.get("signing_public_key"):
+                    from hermes_cli.e2ee_transport import E2EETransport
+                    inner_transport = E2EETransport(
+                        e2ee_cfg["signing_public_key"],
+                        e2ee_cfg.get("signing_algo", "ecdsa"),
+                        inner=inner_transport,
+                    )
+                    logger.info("E2EE transport installed (algo=%s)", e2ee_cfg.get("signing_algo", "ecdsa"))
+                client_kwargs["http_client"] = _httpx.Client(transport=inner_transport)
             except Exception:
                 pass  # Fall through to default transport if socket opts fail
         client = OpenAI(**client_kwargs)
