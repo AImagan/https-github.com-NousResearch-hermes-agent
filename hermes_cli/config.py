@@ -456,6 +456,13 @@ DEFAULT_CONFIG = {
 
     },
 
+    "search": {
+        # Opt-in Chinese word segmentation for session_search. When enabled,
+        # SessionDB stores jieba-tokenized text in the FTS5 index and tokenizes
+        # CJK queries before MATCH.
+        "chinese_tokenization": False,
+    },
+
     # AWS Bedrock provider configuration.
     # Only used when model.provider is "bedrock".
     "bedrock": {
@@ -829,7 +836,7 @@ DEFAULT_CONFIG = {
     },
 
     # Config schema version - bump this when adding new required fields
-    "_config_version": 21,
+    "_config_version": 22,
 }
 
 # =============================================================================
@@ -1885,7 +1892,7 @@ def _normalize_custom_provider_entry(
     from urllib.parse import urlparse
 
     base_url = ""
-    for url_key in ("base_url", "url", "api"):
+    for url_key in ("api", "url", "base_url"):
         raw_url = entry.get(url_key)
         if isinstance(raw_url, str) and raw_url.strip():
             candidate = raw_url.strip()
@@ -2035,7 +2042,7 @@ def check_config_version() -> Tuple[int, int]:
 _KNOWN_ROOT_KEYS = {
     "_config_version", "model", "providers", "fallback_model",
     "fallback_providers", "credential_pool_strategies", "toolsets",
-    "agent", "terminal", "display", "compression", "delegation",
+    "agent", "terminal", "display", "compression", "search", "delegation",
     "auxiliary", "custom_providers", "context", "memory", "gateway",
 }
 
