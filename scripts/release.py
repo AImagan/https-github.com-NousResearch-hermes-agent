@@ -90,6 +90,7 @@ AUTHOR_MAP = {
     "shannon@nousresearch.com": "shannonsands",
     "eri@plasticlabs.ai": "Erosika",
     "hjcpuro@gmail.com": "hjc-puro",
+    "zhangzelin@deepjoy.ai": "cola-runner",
     "xaydinoktay@gmail.com": "aydnOktay",
     "abdullahfarukozden@gmail.com": "Farukest",
     "lovre.pesut@gmail.com": "rovle",
