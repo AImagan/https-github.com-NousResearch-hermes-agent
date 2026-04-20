@@ -1032,6 +1032,18 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             except (Exception, KeyboardInterrupt) as e:
                 logger.debug("Job '%s': failed to close SQLite session store: %s", job_id, e)
 
+        # Best-effort cleanup of MCP stdio subprocesses spawned by this job run.
+        # Without this, repeated cron runs accumulate orphan session-leader
+        # processes (start_new_session=True from the MCP SDK) that escape the
+        # gateway service cgroup on restart.  We only force-kill PIDs tracked in
+        # _stdio_pids — not the full MCP loop, so other concurrent jobs keep
+        # their servers alive.
+        try:
+            from tools.mcp_tool import _kill_orphaned_mcp_children
+            _kill_orphaned_mcp_children()
+        except Exception as _e:
+            logger.debug("Job '%s': MCP orphan cleanup failed: %s", job_id, _e)
+
 
 def tick(verbose: bool = True, adapters=None, loop=None) -> int:
     """
