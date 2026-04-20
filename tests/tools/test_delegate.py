@@ -1286,5 +1286,223 @@ class TestDelegationReasoningEffort(unittest.TestCase):
         self.assertEqual(call_kwargs["reasoning_config"], {"enabled": True, "effort": "medium"})
 
 
+class TestModelProviderOverride(unittest.TestCase):
+    """Per-call model/provider override (200426 — fixes upstream dispatch bug).
+
+    The schema exposes `model` and `provider` at top-level and `model` per-task.
+    These flow through `_resolve_delegation_credentials()` (top-level only) and
+    `_build_child_agent(model=...)` (per-task), so subagents can be routed to
+    a specific model independent of the config default.
+
+    Bug history: prior to 200426, run_agent.py had two hardcoded dispatch sites
+    (lines 7937, 8472) that bypassed the registry handler lambda, silently
+    dropping any new schema params (including upstream's own `acp_command`).
+    These tests guard against that pattern returning.
+    """
+
+    def test_schema_exposes_model_and_provider_top_level(self):
+        """Top-level schema MUST expose `model` and `provider`."""
+        props = DELEGATE_TASK_SCHEMA["parameters"]["properties"]
+        self.assertIn("model", props)
+        self.assertIn("provider", props)
+        self.assertEqual(props["model"]["type"], "string")
+        self.assertEqual(props["provider"]["type"], "string")
+
+    def test_schema_exposes_model_per_task(self):
+        """Per-task schema MUST expose `model` (provider intentionally omitted; documented limitation)."""
+        task_props = DELEGATE_TASK_SCHEMA["parameters"]["properties"]["tasks"]["items"]["properties"]
+        self.assertIn("model", task_props)
+        self.assertNotIn("provider", task_props,
+            "Per-task `provider` not yet supported — workaround: use provider='openrouter' at top level")
+
+    def test_resolve_credentials_no_override(self):
+        """Without overrides, returns config defaults (None when nothing configured)."""
+        parent = _make_mock_parent()
+        with patch("tools.delegate_tool._load_config", return_value={}):
+            creds = _resolve_delegation_credentials({}, parent)
+        self.assertIsNone(creds["model"])
+        self.assertIsNone(creds["provider"])
+
+    def test_resolve_credentials_model_override_beats_config(self):
+        """model_override should take precedence over cfg['model']."""
+        parent = _make_mock_parent()
+        cfg = {"model": "config/default-model"}
+        creds = _resolve_delegation_credentials(
+            cfg, parent, model_override="anthropic/claude-opus-4-7"
+        )
+        self.assertEqual(creds["model"], "anthropic/claude-opus-4-7")
+
+    def test_resolve_credentials_provider_override_drives_runtime(self):
+        """provider_override should take precedence over cfg['provider'] AND drive credential lookup."""
+        parent = _make_mock_parent()
+        cfg = {"provider": "config-provider"}
+        # Stub runtime resolver to confirm provider_override is what gets resolved
+        fake_runtime = {
+            "provider": "openrouter",
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key": "sk-test",
+            "api_mode": "chat_completions",
+        }
+        with patch("hermes_cli.runtime_provider.resolve_runtime_provider", return_value=fake_runtime) as mock_resolve:
+            creds = _resolve_delegation_credentials(
+                cfg, parent, provider_override="openrouter"
+            )
+        # The override (not the cfg value) must have been passed to resolve_runtime_provider
+        mock_resolve.assert_called_once_with(requested="openrouter")
+        self.assertEqual(creds["provider"], "openrouter")
+        self.assertEqual(creds["base_url"], "https://openrouter.ai/api/v1")
+
+    def test_resolve_credentials_invalid_provider_raises_valueerror(self):
+        """Unknown provider override should raise ValueError with helpful message."""
+        parent = _make_mock_parent()
+        with patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            side_effect=Exception("Unknown provider 'totally-fake'"),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                _resolve_delegation_credentials(
+                    {}, parent, provider_override="totally-fake"
+                )
+        self.assertIn("totally-fake", str(ctx.exception))
+        self.assertIn("Available providers", str(ctx.exception))
+
+    def test_delegate_task_invalid_provider_returns_tool_error(self):
+        """Bad provider override should bubble up as a tool_error, not a crash."""
+        parent = _make_mock_parent()
+        with patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            side_effect=Exception("Unknown provider 'totally-fake'"),
+        ):
+            result = json.loads(delegate_task(
+                goal="should never run",
+                provider="totally-fake",
+                parent_agent=parent,
+            ))
+        self.assertIn("error", result)
+        self.assertIn("totally-fake", result["error"])
+
+    @patch("tools.delegate_tool._build_child_agent")
+    @patch("tools.delegate_tool._run_single_child")
+    def test_delegate_task_top_level_model_override_threads_through(
+        self, mock_run, mock_build
+    ):
+        """Top-level model='X' should reach _build_child_agent(model='X')."""
+        mock_run.return_value = {
+            "task_index": 0, "status": "completed",
+            "summary": "ok", "api_calls": 1, "duration_seconds": 0.1,
+        }
+        mock_build.return_value = MagicMock()
+        parent = _make_mock_parent()
+
+        delegate_task(
+            goal="test override",
+            model="anthropic/claude-opus-4-7",
+            provider=None,
+            parent_agent=parent,
+        )
+        # _build_child_agent must have received the override model
+        build_kwargs = mock_build.call_args[1]
+        self.assertEqual(build_kwargs["model"], "anthropic/claude-opus-4-7")
+
+    @patch("tools.delegate_tool._build_child_agent")
+    @patch("tools.delegate_tool._run_single_child")
+    def test_delegate_task_per_task_model_overrides_top_level(
+        self, mock_run, mock_build
+    ):
+        """In a batch, per-task model should override the top-level model for that task."""
+        mock_run.side_effect = [
+            {"task_index": 0, "status": "completed", "summary": "A", "api_calls": 1, "duration_seconds": 0.1},
+            {"task_index": 1, "status": "completed", "summary": "B", "api_calls": 1, "duration_seconds": 0.1},
+        ]
+        mock_build.return_value = MagicMock()
+        parent = _make_mock_parent()
+
+        delegate_task(
+            model="anthropic/claude-opus-4-7",  # batch default
+            tasks=[
+                {"goal": "use opus (inherits)"},
+                {"goal": "use haiku (override)", "model": "anthropic/claude-haiku-4-5"},
+            ],
+            parent_agent=parent,
+        )
+        # Two _build_child_agent calls: first inherits top-level, second uses per-task override
+        self.assertEqual(mock_build.call_count, 2)
+        first_kwargs = mock_build.call_args_list[0][1]
+        second_kwargs = mock_build.call_args_list[1][1]
+        self.assertEqual(first_kwargs["model"], "anthropic/claude-opus-4-7")
+        self.assertEqual(second_kwargs["model"], "anthropic/claude-haiku-4-5")
+
+    def test_delegate_task_no_override_falls_back_to_config(self):
+        """With no override, _resolve_delegation_credentials returns cfg['model']."""
+        parent = _make_mock_parent()
+        cfg = {"model": "config/default-model"}
+        creds = _resolve_delegation_credentials(cfg, parent)
+        self.assertEqual(creds["model"], "config/default-model")
+
+
+class TestRunAgentDispatchForwarding(unittest.TestCase):
+    """Regression guard for the upstream dispatch bug fixed 200426.
+
+    `run_agent.py` has TWO hardcoded dispatch sites for `delegate_task`
+    (lines ~7937 and ~8472 as of 200426) that pass a fixed parameter list to
+    `_delegate_task()`. If a future change adds a new `delegate_task` schema
+    parameter and forgets to update BOTH dispatch sites, the parameter is
+    silently dropped — exactly the bug that broke `acp_command` upstream.
+
+    These tests verify the dispatch sites forward the params we depend on.
+    """
+
+    def test_run_agent_dispatch_sites_forward_model_and_provider(self):
+        """Both dispatch sites in run_agent.py must forward model/provider/acp_command/acp_args."""
+        from pathlib import Path
+        run_agent_path = Path(__file__).resolve().parents[2] / "run_agent.py"
+        source = run_agent_path.read_text()
+
+        # Find every direct dispatch to _delegate_task( ... ).  Use paren-balance
+        # walking instead of a regex because each dispatch contains nested
+        # function_args.get("...") calls whose parens would confuse a naive regex.
+        dispatches = []
+        token = "_delegate_task("
+        idx = 0
+        while True:
+            start = source.find(token, idx)
+            if start == -1:
+                break
+            # Walk forward, balancing parens, to find the matching close
+            depth = 0
+            i = start + len(token) - 1  # position of the opening "("
+            end = -1
+            while i < len(source):
+                ch = source[i]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end = i
+                        break
+                i += 1
+            if end == -1:
+                self.fail(f"Unbalanced parens after _delegate_task( at offset {start}")
+            dispatches.append(source[start + len(token):end])
+            idx = end + 1
+
+        # We expect at least 2 dispatch sites (sequential + concurrent paths)
+        self.assertGreaterEqual(
+            len(dispatches), 2,
+            "Expected at least 2 _delegate_task dispatch sites in run_agent.py"
+        )
+
+        required_kwargs = ("model=", "provider=", "acp_command=", "acp_args=")
+        for i, dispatch_args in enumerate(dispatches):
+            for kw in required_kwargs:
+                self.assertIn(
+                    kw, dispatch_args,
+                    f"run_agent.py _delegate_task dispatch #{i+1} is missing '{kw}' — "
+                    f"upstream dispatch-bug regression. Add `{kw}function_args.get('{kw[:-1]}')` "
+                    f"to keep schema params from being silently dropped."
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
