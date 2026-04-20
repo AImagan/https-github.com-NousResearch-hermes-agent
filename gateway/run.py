@@ -5417,6 +5417,7 @@ class GatewayRunner:
                                     api_key=result.api_key,
                                     base_url=result.base_url,
                                     api_mode=result.api_mode,
+                                    fallback_model=getattr(_self, "_fallback_model", None),
                                 )
                             except Exception as exc:
                                 logger.warning("Picker model switch failed for cached agent: %s", exc)
@@ -5532,6 +5533,7 @@ class GatewayRunner:
                     api_key=result.api_key,
                     base_url=result.base_url,
                     api_mode=result.api_mode,
+                    fallback_model=getattr(self, "_fallback_model", None),
                 )
             except Exception as exc:
                 logger.warning("In-place model switch failed for cached agent: %s", exc)
