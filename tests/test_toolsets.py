@@ -198,12 +198,28 @@ class TestToolsetConsistency:
                 assert inc in TOOLSETS, f"{name} includes unknown toolset '{inc}'"
 
     def test_hermes_platforms_share_core_tools(self):
-        """All hermes-* platform toolsets should have the same tools."""
-        platforms = ["hermes-cli", "hermes-telegram", "hermes-discord", "hermes-whatsapp", "hermes-slack", "hermes-signal", "hermes-homeassistant"]
-        tool_sets = [set(TOOLSETS[p]["tools"]) for p in platforms]
-        # All platform toolsets should be identical
-        for ts in tool_sets[1:]:
-            assert ts == tool_sets[0]
+        """Messaging/platform toolsets keep the shared Hermes core.
+
+        Individual platforms may add a small number of platform-specific
+        tools on top of the common core (for example Discord server helpers).
+        """
+        platforms = [
+            "hermes-cli",
+            "hermes-telegram",
+            "hermes-discord",
+            "hermes-whatsapp",
+            "hermes-slack",
+            "hermes-signal",
+            "hermes-homeassistant",
+        ]
+        core = set(TOOLSETS["hermes-cli"]["tools"])
+        allowed_extras = {
+            "hermes-discord": {"discord_server"},
+        }
+        for platform in platforms[1:]:
+            tools = set(TOOLSETS[platform]["tools"])
+            assert core.issubset(tools)
+            assert tools - core == allowed_extras.get(platform, set())
 
 
 class TestPluginToolsets:

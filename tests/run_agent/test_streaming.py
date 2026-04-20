@@ -170,6 +170,9 @@ class TestStreamingAccumulator:
 
         agent = AIAgent(
             model="test/model",
+            provider="openrouter",
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
             quiet_mode=True,
             skip_context_files=True,
             skip_memory=True,
@@ -1130,4 +1133,3 @@ class TestPartialToolCallWarning:
         assert "Stream stalled" not in content, (
             f"Unexpected warning on text-only partial stream: {content!r}"
         )
-
