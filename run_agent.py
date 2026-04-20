@@ -4462,31 +4462,30 @@ class AIAgent:
         # Tests in ``tests/run_agent/test_create_openai_client_reuse.py`` and
         # ``tests/run_agent/test_sequential_chats_live.py`` pin this invariant.
         if "http_client" not in client_kwargs:
-            try:
-                import httpx as _httpx
-                import socket as _socket
-                _sock_opts = [(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE, 1)]
-                if hasattr(_socket, "TCP_KEEPIDLE"):
-                    # Linux
-                    _sock_opts.append((_socket.IPPROTO_TCP, _socket.TCP_KEEPIDLE, 30))
-                    _sock_opts.append((_socket.IPPROTO_TCP, _socket.TCP_KEEPINTVL, 10))
-                    _sock_opts.append((_socket.IPPROTO_TCP, _socket.TCP_KEEPCNT, 3))
-                elif hasattr(_socket, "TCP_KEEPALIVE"):
-                    # macOS (uses TCP_KEEPALIVE instead of TCP_KEEPIDLE)
-                    _sock_opts.append((_socket.IPPROTO_TCP, _socket.TCP_KEEPALIVE, 30))
-                inner_transport = _httpx.HTTPTransport(socket_options=_sock_opts)
-                e2ee_cfg = getattr(self, "_e2ee_config", None)
-                if e2ee_cfg and e2ee_cfg.get("signing_public_key"):
-                    from hermes_cli.e2ee_transport import E2EETransport
-                    inner_transport = E2EETransport(
-                        e2ee_cfg["signing_public_key"],
-                        e2ee_cfg.get("signing_algo", "ecdsa"),
-                        inner=inner_transport,
-                    )
-                    logger.info("E2EE transport installed (algo=%s)", e2ee_cfg.get("signing_algo", "ecdsa"))
-                client_kwargs["http_client"] = _httpx.Client(transport=inner_transport)
-            except Exception:
-                pass  # Fall through to default transport if socket opts fail
+            import httpx as _httpx
+            import socket as _socket
+            _sock_opts = [(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE, 1)]
+            if hasattr(_socket, "TCP_KEEPIDLE"):
+                # Linux
+                _sock_opts.append((_socket.IPPROTO_TCP, _socket.TCP_KEEPIDLE, 30))
+                _sock_opts.append((_socket.IPPROTO_TCP, _socket.TCP_KEEPINTVL, 10))
+                _sock_opts.append((_socket.IPPROTO_TCP, _socket.TCP_KEEPCNT, 3))
+            elif hasattr(_socket, "TCP_KEEPALIVE"):
+                # macOS (uses TCP_KEEPALIVE instead of TCP_KEEPIDLE)
+                _sock_opts.append((_socket.IPPROTO_TCP, _socket.TCP_KEEPALIVE, 30))
+            inner_transport = _httpx.HTTPTransport(socket_options=_sock_opts)
+            e2ee_cfg = getattr(self, "_e2ee_config", None)
+            if e2ee_cfg and e2ee_cfg.get("signing_public_key"):
+                from hermes_cli.e2ee_transport import E2EETransport
+                inner_transport = E2EETransport(
+                    e2ee_cfg["signing_public_key"],
+                    e2ee_cfg.get("signing_algo", "ecdsa"),
+                    inner=inner_transport,
+                )
+                logger.info("E2EE transport installed (algo=%s, key[:16]=%s)",
+                            e2ee_cfg.get("signing_algo", "ecdsa"),
+                            e2ee_cfg["signing_public_key"][:16])
+            client_kwargs["http_client"] = _httpx.Client(transport=inner_transport)
         client = OpenAI(**client_kwargs)
         logger.info(
             "OpenAI client created (%s, shared=%s) %s",
